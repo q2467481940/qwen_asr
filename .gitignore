@@ -22,3 +22,8 @@ wheels/
 .vscode/
 venv/
 env/
+# Logs
+*.log
+
+# Model files
+Qwen3-ASR-*/

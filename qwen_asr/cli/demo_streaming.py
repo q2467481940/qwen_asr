@@ -40,6 +40,9 @@ class Session:
     state: object
     created_at: float
     last_seen: float
+    last_text: str = ""
+    unchanged_result_sec: float = 0.0
+    finalized: bool = False
 
 
 app = Flask(__name__)
@@ -48,6 +51,7 @@ global asr
 global UNFIXED_CHUNK_NUM
 global UNFIXED_TOKEN_NUM
 global CHUNK_SIZE_SEC
+global UNCHANGED_RESULT_END_SEC
 
 SESSIONS: Dict[str, Session] = {}
 SESSION_TTL_SEC = 10 * 60
@@ -70,6 +74,14 @@ def _get_session(session_id: str) -> Optional[Session]:
     if s:
         s.last_seen = time.time()
     return s
+
+
+def _session_payload(s: Session, status: int):
+    return {
+        "language": getattr(s.state, "language", "") or "",
+        "text": getattr(s.state, "text", "") or "",
+        "status": status,
+    }
 
 
 INDEX_HTML = r"""<!doctype html>
@@ -221,6 +233,8 @@ INDEX_HTML = r"""<!doctype html>
 
   const CHUNK_MS = 500;
   const TARGET_SR = 16000;
+  const MAX_BUF_SEC = 8;
+  const MAX_BUF_SAMPLES = Math.round(TARGET_SR * MAX_BUF_SEC);
 
   let audioCtx = null;
   let processor = null;
@@ -334,6 +348,9 @@ INDEX_HTML = r"""<!doctype html>
         const input = e.inputBuffer.getChannelData(0);
         const resampled = resampleLinear(input, audioCtx.sampleRate, TARGET_SR);
         buf = concatFloat32(buf, resampled);
+        if (buf.length > MAX_BUF_SAMPLES) {
+          buf = buf.slice(buf.length - MAX_BUF_SAMPLES);
+        }
         if (!pushing) pump();
       };
 
@@ -443,14 +460,25 @@ def api_chunk():
 
     wav = np.frombuffer(raw, dtype=np.float32).reshape(-1)
 
+    if s.finalized:
+        return jsonify(_session_payload(s, 2))
+
     asr.streaming_transcribe(wav, s.state)
 
-    return jsonify(
-        {
-            "language": getattr(s.state, "language", "") or "",
-            "text": getattr(s.state, "text", "") or "",
-        }
-    )
+    text = getattr(s.state, "text", "") or ""
+    if text:
+        if text != s.last_text:
+            s.last_text = text
+            s.unchanged_result_sec = 0.0
+        else:
+            s.unchanged_result_sec += wav.shape[0] / 16000.0
+
+    if s.last_text and s.unchanged_result_sec >= UNCHANGED_RESULT_END_SEC:
+        asr.finish_streaming_transcribe(s.state)
+        s.finalized = True
+        return jsonify(_session_payload(s, 2))
+
+    return jsonify(_session_payload(s, 1))
 
 
 @app.post("/api/finish")
@@ -460,11 +488,10 @@ def api_finish():
     if not s:
         return jsonify({"error": "invalid session_id"}), 400
 
-    asr.finish_streaming_transcribe(s.state)
-    out = {
-        "language": getattr(s.state, "language", "") or "",
-        "text": getattr(s.state, "text", "") or "",
-    }
+    if not s.finalized:
+        asr.finish_streaming_transcribe(s.state)
+        s.finalized = True
+    out = _session_payload(s, 2)
     SESSIONS.pop(session_id, None)
     return jsonify(out)
 
@@ -475,10 +502,12 @@ def parse_args():
     p.add_argument("--host", default="0.0.0.0", help="Bind host")
     p.add_argument("--port", type=int, default=8000, help="Bind port")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.8, help="vLLM GPU memory utilization")
+    p.add_argument("--max-model-len", type=int, default=None, help="Override vLLM max model length")
 
     p.add_argument("--unfixed-chunk-num", type=int, default=4)
     p.add_argument("--unfixed-token-num", type=int, default=5)
     p.add_argument("--chunk-size-sec", type=float, default=1.0)
+    p.add_argument("--unchanged-result-end-sec", type=float, default=2.0, help="Return status=2 after this many seconds without text changes")
     return p.parse_args()
 
 
@@ -489,16 +518,22 @@ def main():
     global UNFIXED_CHUNK_NUM
     global UNFIXED_TOKEN_NUM
     global CHUNK_SIZE_SEC
+    global UNCHANGED_RESULT_END_SEC
 
     UNFIXED_CHUNK_NUM = args.unfixed_chunk_num
     UNFIXED_TOKEN_NUM = args.unfixed_token_num
     CHUNK_SIZE_SEC = args.chunk_size_sec
+    UNCHANGED_RESULT_END_SEC = args.unchanged_result_end_sec
 
-    asr = Qwen3ASRModel.LLM(
+    llm_kwargs = dict(
         model=args.asr_model_path,
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_new_tokens=32,
     )
+    if args.max_model_len is not None:
+        llm_kwargs["max_model_len"] = args.max_model_len
+
+    asr = Qwen3ASRModel.LLM(**llm_kwargs)
     print("Model loaded.")
     app.run(host=args.host, port=args.port, debug=False, use_reloader=False, threaded=True)
 
